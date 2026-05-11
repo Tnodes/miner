@@ -1,0 +1,39 @@
+[package]
+name = "equihash-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GPU-accelerated Equihash (96,5) solver for Equium — CUDA and OpenCL backends"
+
+[features]
+default = []
+cuda = ["cudarc"]
+opencl = ["ocl"]
+
+[dependencies]
+equihash-core = { path = "../equihash-core", features = ["solver"] }
+equihash = { workspace = true }
+blake2b_simd = { workspace = true }
+log = "0.4"
+anyhow = "1"
+crossbeam-channel = "0.5"
+crossbeam-utils = "0.8"
+rand = { workspace = true }
+
+# CUDA backend (NVIDIA)
+# Requires a CUDA version feature. `cuda-12060` uses pre-generated bindings
+# that work with CUDA 12.6+ (forward-compatible with 12.7, 12.8, etc.) without
+# needing the CUDA toolkit headers at build time — only the driver at runtime.
+# Change to `cuda-11070` etc. for older CUDA versions, or add
+# `cuda-version-from-build-system` to auto-detect from CUDA_PATH.
+cudarc = { version = "0.12", optional = true, features = ["driver", "nvrtc", "cuda-12060"] }
+
+# OpenCL backend (AMD / Intel / NVIDIA fallback)
+ocl = { version = "0.19", optional = true }
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+rand = { workspace = true }
+hex = { workspace = true }

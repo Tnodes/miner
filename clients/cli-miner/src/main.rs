@@ -71,6 +71,24 @@ struct Args {
     /// wins the round.
     #[arg(long, short = 't', default_value_t = 0)]
     threads: usize,
+
+    /// Enable GPU-accelerated leaf hash generation. Requires the binary to
+    /// be compiled with `--features gpu-cuda` or `--features gpu-opencl`.
+    /// When enabled, BLAKE2b leaf hashing runs on the GPU while Wagner
+    /// collision rounds run on the CPU with multi-threaded parallelism
+    /// across the nonce batch.
+    #[arg(long)]
+    gpu: bool,
+
+    /// GPU device index (default: 0, the first device).
+    #[arg(long, default_value_t = 0)]
+    gpu_device: usize,
+
+    /// Number of nonces per GPU batch. Larger batches increase throughput
+    /// but require more GPU memory (~1.5 MB per nonce). Recommended:
+    /// 256–2048 depending on GPU VRAM.
+    #[arg(long, default_value_t = 512)]
+    gpu_batch_size: usize,
 }
 
 // ANSI styling shortcuts. Colors are picked to look good against either a
@@ -104,7 +122,14 @@ fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
         .format(|buf, record| {
             use std::io::Write;
-            writeln!(buf, "{}{}{}  {}", C_GRAY, record.level(), C_RESET, record.args())
+            writeln!(
+                buf,
+                "{}{}{}  {}",
+                C_GRAY,
+                record.level(),
+                C_RESET,
+                record.args()
+            )
         })
         .init();
 
@@ -127,6 +152,53 @@ fn main() -> Result<()> {
 
     print_boot(&miner, &program_id, network_label);
 
+    // ── GPU solver initialisation ─────────────────────────────────────────
+    // When --gpu is set and the binary was compiled with a GPU feature,
+    // create the solver now.  Failure is non-fatal — we fall back to CPU.
+    #[cfg(feature = "gpu")]
+    let mut gpu_solver: Option<Box<dyn equihash_gpu::GpuSolver>> = None;
+    #[cfg(feature = "gpu")]
+    if args.gpu {
+        let gpu_cfg = equihash_gpu::SolverConfig {
+            batch_size: args.gpu_batch_size,
+            device_index: args.gpu_device,
+            ..Default::default()
+        };
+        match equihash_gpu::create_solver(gpu_cfg) {
+            Ok(solver) => {
+                println!(
+                    "   {}accel{}   {}GPU{} — {}{}  (batch {})",
+                    C_DIM,
+                    C_RESET,
+                    C_GOLD_B,
+                    C_RESET,
+                    solver.device_name(),
+                    C_RESET,
+                    args.gpu_batch_size,
+                );
+                gpu_solver = Some(solver);
+            }
+            Err(e) => {
+                println!(
+                    "   {}accel{}   {}GPU init failed:{} {} — using CPU",
+                    C_DIM, C_RESET, C_ROSE, C_RESET, e,
+                );
+            }
+        }
+    }
+    #[cfg(not(feature = "gpu"))]
+    if args.gpu {
+        println!(
+            "   {}accel{}   {}--gpu specified but binary not compiled with GPU support{}",
+            C_DIM, C_RESET, C_ROSE, C_RESET,
+        );
+        println!(
+            "            {}recompile with: cargo build -p equium-cli-miner --release --features gpu-cuda{}",
+            C_GRAY, C_RESET,
+        );
+        std::process::exit(1);
+    }
+
     let mut blocks_mined = 0u64;
     let started_at = Instant::now();
 
@@ -137,9 +209,9 @@ fn main() -> Result<()> {
     let token_program_id = {
         let cfg = fetch_config(&rpc, &config_pda)
             .with_context(|| format!("fetch config at {}", config_pda))?;
-        let mint_acct = rpc.get_account(&cfg.mint).with_context(|| {
-            format!("fetch mint {} for token program detection", cfg.mint)
-        })?;
+        let mint_acct = rpc
+            .get_account(&cfg.mint)
+            .with_context(|| format!("fetch mint {} for token program detection", cfg.mint))?;
         mint_acct.owner
     };
     let mut current_height: u64 = u64::MAX;
@@ -167,9 +239,15 @@ fn main() -> Result<()> {
             println!();
             println!(
                 "   {}round #{}{}   {}prize {} EQM{}   {}target 0x{}…{}",
-                C_BOLD, cfg.block_height, C_RESET,
-                C_DIM, format_reward(cfg.current_epoch_reward), C_RESET,
-                C_DIM, hex::encode(&cfg.current_target[..4]), C_RESET,
+                C_BOLD,
+                cfg.block_height,
+                C_RESET,
+                C_DIM,
+                format_reward(cfg.current_epoch_reward),
+                C_RESET,
+                C_DIM,
+                hex::encode(&cfg.current_target[..4]),
+                C_RESET,
             );
             println!("{}{}{}", C_GRAY, RULE, C_RESET);
         }
@@ -194,7 +272,11 @@ fn main() -> Result<()> {
             match submit_advance_empty_round(&rpc, &miner_kp, &program_id, &config_pda) {
                 Ok(sig) => println!(
                     "     {}↳ advanced empty round{}   {}sig {}{}",
-                    C_SAGE, C_RESET, C_GRAY, short_sig(&sig), C_RESET
+                    C_SAGE,
+                    C_RESET,
+                    C_GRAY,
+                    short_sig(&sig),
+                    C_RESET
                 ),
                 Err(e) => {
                     let reason = if e.to_string().contains("RoundStillActive") {
@@ -211,27 +293,53 @@ fn main() -> Result<()> {
         }
 
         let solve_started = Instant::now();
-        let input = build_input(
-            &cfg.current_challenge,
-            &miner.to_bytes(),
-            cfg.block_height,
-        );
+        let input = build_input(&cfg.current_challenge, &miner.to_bytes(), cfg.block_height);
         let thread_count = if args.threads == 0 {
             num_cpus::get().max(1)
         } else {
             args.threads
         };
 
-        // Race N worker threads against the same target. First below-target
-        // solution wins the round; others abort via the shared stop flag.
-        let solution = match race_for_solution(
+        // Race for a solution — GPU-accelerated or CPU-only.
+        //
+        // When GPU is active the solver generates a batch of leaf hashes on
+        // the GPU, then fans out Wagner collision rounds across `thread_count`
+        // CPU threads — one nonce per thread.  The BLAKE2b work (the hot path)
+        // is massively parallel on the GPU, while the Wagner sort+collision
+        // logic runs on the CPU where it's simpler and already well-optimised.
+        #[cfg(feature = "gpu")]
+        let solution = if let Some(ref mut solver) = gpu_solver {
+            race_for_solution_gpu(
+                solver.as_mut(),
+                cfg.equihash_n,
+                cfg.equihash_k,
+                &input,
+                &cfg.current_target,
+                args.gpu_batch_size,
+                thread_count,
+            )
+        } else {
+            race_for_solution(
+                cfg.equihash_n,
+                cfg.equihash_k,
+                &input,
+                &cfg.current_target,
+                thread_count,
+                args.max_nonces_per_round,
+            )
+        };
+
+        #[cfg(not(feature = "gpu"))]
+        let solution = race_for_solution(
             cfg.equihash_n,
             cfg.equihash_k,
             &input,
             &cfg.current_target,
             thread_count,
             args.max_nonces_per_round,
-        ) {
+        );
+
+        let solution = match solution {
             Some((sol, nonces_tried)) => {
                 total_nonces = total_nonces.saturating_add(nonces_tried);
                 sol
@@ -239,19 +347,25 @@ fn main() -> Result<()> {
             None => {
                 // No below-target nonce in this budget. Bump the counter,
                 // refetch config, try again.
-                total_nonces = total_nonces.saturating_add(
-                    args.max_nonces_per_round * thread_count as u64,
-                );
+                total_nonces =
+                    total_nonces.saturating_add(args.max_nonces_per_round * thread_count as u64);
                 try_in_round += 1;
                 let solve_ms = solve_started.elapsed().as_millis() as u64;
                 let session_secs = started_at.elapsed().as_secs_f64().max(0.001);
                 let hashrate = total_nonces as f64 / session_secs;
                 println!(
                     "     {}· try #{}{}   {}exhausted{}        {}{}ms{}   {}{}{}",
-                    C_GRAY, try_in_round, C_RESET,
-                    C_DIM, C_RESET,
-                    C_DIM, solve_ms, C_RESET,
-                    C_GOLD, fmt_hashrate(hashrate), C_RESET,
+                    C_GRAY,
+                    try_in_round,
+                    C_RESET,
+                    C_DIM,
+                    C_RESET,
+                    C_DIM,
+                    solve_ms,
+                    C_RESET,
+                    C_GOLD,
+                    fmt_hashrate(hashrate),
+                    C_RESET,
                 );
                 continue;
             }
@@ -285,11 +399,20 @@ fn main() -> Result<()> {
                 total_reward_base = total_reward_base.saturating_add(cfg.current_epoch_reward);
                 println!(
                     "     {}✓ MINED!{}   {}+{} EQM{}     {}try #{}{}   {}{}ms{}   {}{}{}",
-                    C_SAGE_B, C_RESET,
-                    C_BOLD, format_reward(cfg.current_epoch_reward), C_RESET,
-                    C_DIM, try_in_round, C_RESET,
-                    C_DIM, solve_ms, C_RESET,
-                    C_GOLD_B, fmt_hashrate(hashrate), C_RESET,
+                    C_SAGE_B,
+                    C_RESET,
+                    C_BOLD,
+                    format_reward(cfg.current_epoch_reward),
+                    C_RESET,
+                    C_DIM,
+                    try_in_round,
+                    C_RESET,
+                    C_DIM,
+                    solve_ms,
+                    C_RESET,
+                    C_GOLD_B,
+                    fmt_hashrate(hashrate),
+                    C_RESET,
                 );
                 println!("       {}sig {}{}", C_GRAY, short_sig(&sig), C_RESET);
                 println!();
@@ -307,10 +430,18 @@ fn main() -> Result<()> {
                 let reason = classify_submit_err(&e.to_string());
                 println!(
                     "     {}· try #{}{}   {}{}{}        {}{}ms{}   {}{}{}",
-                    C_GRAY, try_in_round, C_RESET,
-                    C_DIM, reason, C_RESET,
-                    C_DIM, solve_ms, C_RESET,
-                    C_GOLD, fmt_hashrate(hashrate), C_RESET,
+                    C_GRAY,
+                    try_in_round,
+                    C_RESET,
+                    C_DIM,
+                    reason,
+                    C_RESET,
+                    C_DIM,
+                    solve_ms,
+                    C_RESET,
+                    C_GOLD,
+                    fmt_hashrate(hashrate),
+                    C_RESET,
                 );
                 std::thread::sleep(Duration::from_millis(200));
                 continue;
@@ -322,7 +453,8 @@ fn main() -> Result<()> {
             println!();
             println!(
                 "   {}session complete{}  ·  {} blocks  ·  avg latency {:.1}s  ·  {}",
-                C_ROSE_B, C_RESET,
+                C_ROSE_B,
+                C_RESET,
                 args.max_blocks,
                 elapsed / blocks_mined as f64,
                 fmt_hashrate(hashrate),
@@ -340,9 +472,26 @@ fn print_boot(miner: &Pubkey, program: &Pubkey, network: &str) {
     );
     println!();
     println!("{}{}{}", C_GRAY, RULE, C_RESET);
-    println!("   {}miner{}     {}{}{}", C_DIM, C_RESET, C_TEAL, short_pk(miner), C_RESET);
-    println!("   {}program{}   {}{}{}", C_DIM, C_RESET, C_TEAL, short_pk(program), C_RESET);
-    println!("   {}network{}   {}{}{}", C_DIM, C_RESET, C_TEAL, network, C_RESET);
+    println!(
+        "   {}miner{}     {}{}{}",
+        C_DIM,
+        C_RESET,
+        C_TEAL,
+        short_pk(miner),
+        C_RESET
+    );
+    println!(
+        "   {}program{}   {}{}{}",
+        C_DIM,
+        C_RESET,
+        C_TEAL,
+        short_pk(program),
+        C_RESET
+    );
+    println!(
+        "   {}network{}   {}{}{}",
+        C_DIM, C_RESET, C_TEAL, network, C_RESET
+    );
     println!("{}{}{}", C_GRAY, RULE, C_RESET);
 }
 
@@ -398,7 +547,9 @@ fn format_reward(base_units: u64) -> String {
     if frac == 0 {
         format!("{}", whole)
     } else {
-        format!("{}.{:06}", whole, frac).trim_end_matches('0').to_string()
+        format!("{}.{:06}", whole, frac)
+            .trim_end_matches('0')
+            .to_string()
     }
 }
 
@@ -499,6 +650,56 @@ fn race_for_solution(
     winner.map(|w| (w, nonces_tried))
 }
 
+/// GPU-accelerated variant of [`race_for_solution`].
+///
+/// Generates `batch_size` random nonces, pushes their leaf hashes through
+/// the GPU solver, then fans out Wagner collision rounds across `cpu_threads`
+/// CPU threads.  Returns the first below-target solution plus the batch
+/// nonce count.
+#[cfg(feature = "gpu")]
+#[allow(clippy::too_many_arguments)]
+fn race_for_solution_gpu(
+    solver: &mut dyn equihash_gpu::GpuSolver,
+    n: u32,
+    k: u32,
+    input: &[u8; equihash_core::challenge::I_LEN],
+    target: &[u8; 32],
+    batch_size: usize,
+    cpu_threads: usize,
+) -> Option<(RaceWinner, u64)> {
+    use rand::Rng;
+
+    // Generate a fresh batch of random nonces.
+    let nonces: Vec<[u8; 32]> = (0..batch_size)
+        .map(|_| {
+            let mut nonce = [0u8; 32];
+            rand::thread_rng().fill(&mut nonce);
+            nonce
+        })
+        .collect();
+
+    // GPU: generate leaf hashes (BLAKE2b).  This is the hot path.
+    let leaves = solver.generate_leaves(&nonces, input).ok()?;
+
+    // CPU: run Wagner collision rounds, multi-threaded across nonces.
+    let solutions = equihash_gpu::run_wagner_cpu(&leaves, n, k, input, &nonces, cpu_threads);
+
+    // Return the first solution that falls under the difficulty target.
+    for sol in solutions {
+        if hash_under_target(&sol.solution_hash, target) {
+            return Some((
+                RaceWinner {
+                    nonce: sol.nonce,
+                    soln_indices: sol.soln_indices,
+                },
+                nonces.len() as u64,
+            ));
+        }
+    }
+
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn submit_mine(
     rpc: &RpcClient,
@@ -548,12 +749,7 @@ fn submit_mine(
     let cu_ix = ComputeBudgetInstruction::set_compute_unit_limit(cu_limit);
 
     let recent = rpc.get_latest_blockhash()?;
-    let tx = Transaction::new_signed_with_payer(
-        &[cu_ix, ix],
-        Some(&miner),
-        &[miner_kp],
-        recent,
-    );
+    let tx = Transaction::new_signed_with_payer(&[cu_ix, ix], Some(&miner), &[miner_kp], recent);
     let sig = rpc.send_and_confirm_transaction(&tx)?;
     Ok(sig.to_string())
 }

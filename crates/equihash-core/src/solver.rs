@@ -150,7 +150,9 @@ fn round(rows: Vec<Row>, cbits: usize) -> Vec<Row> {
     out
 }
 
-fn compress_indices(n: u32, k: u32, indices: &[u32]) -> Vec<u8> {
+/// Compress Equihash solution indices into the canonical bit-packed encoding
+/// expected by the on-chain verifier.
+pub fn compress_indices(n: u32, k: u32, indices: &[u32]) -> Vec<u8> {
     let bits_per = cbits_of(n, k) + 1;
     let total_bits = bits_per * indices.len();
     let total_bytes = total_bits.div_ceil(8);
@@ -242,7 +244,12 @@ pub fn try_nonce(base: &BaseState, input: &[u8; I_LEN], nonce: &[u8; 32]) -> Opt
 /// (the WASM solver in the browser miner uses this). Multi-threaded callers
 /// should use `BaseState::new` + `try_nonce` and parallelize at the
 /// nonce-selection level.
-pub fn solve<F>(n: u32, k: u32, input: &[u8; I_LEN], mut next_nonce: F) -> Result<Solution, SolveError>
+pub fn solve<F>(
+    n: u32,
+    k: u32,
+    input: &[u8; I_LEN],
+    mut next_nonce: F,
+) -> Result<Solution, SolveError>
 where
     F: FnMut() -> Option<[u8; 32]>,
 {

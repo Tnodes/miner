@@ -5,12 +5,19 @@ edition.workspace = true
 license.workspace = true
 description = "Reference CLI miner for Equium ($EQM)"
 
+[features]
+default = []
+gpu = ["equihash-gpu"]
+gpu-cuda = ["gpu", "equihash-gpu/cuda"]
+gpu-opencl = ["gpu", "equihash-gpu/opencl"]
+
 [[bin]]
 name = "equium-miner"
 path = "src/main.rs"
 
 [dependencies]
 equihash-core = { path = "../../crates/equihash-core", features = ["solver"] }
+equihash-gpu = { path = "../../crates/equihash-gpu", optional = true }
 equium = { path = "../../programs/equium", features = ["no-entrypoint"] }
 anchor-client = "0.31.1"
 anchor-lang = { workspace = true }
